@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState, useCallback, useRef, useEffect } from 'react';
-import { Play, RotateCcw, Download, CheckCircle2, Loader2, Wand2, XCircle } from 'lucide-react';
+import { Play, RotateCcw, Download, CheckCircle2, Loader2, Wand2, XCircle, History, Save } from 'lucide-react';
 import { Dropzone } from './Dropzone';
 import { SettingsPanel } from './SettingsPanel';
 import { ResultsTable, ProcessedImage } from './ResultsTable';
@@ -12,10 +12,13 @@ import { recommendCompressionSettings } from '@/ai/flows/ai-recommended-compress
 import JSZip from 'jszip';
 import { useToast } from '@/hooks/use-toast';
 
+// Real-world: Use a moving average for more stable time estimation
+const EMA_ALPHA = 0.3; 
+
 export default function MainApp() {
   const [files, setFiles] = useState<File[]>([]);
   const [options, setOptions] = useState<CompressionOptions>({
-    quality: 85, // 85 is the industry sweet spot for web
+    quality: 85,
     format: 'image/webp',
     skipIfLarger: true
   });
@@ -23,27 +26,35 @@ export default function MainApp() {
   const [progress, setProgress] = useState(0);
   const [estimatedTime, setEstimatedTime] = useState<string | null>(null);
   const [results, setResults] = useState<ProcessedImage[]>([]);
+  const [avgTimePerFile, setAvgTimePerFile] = useState<number | null>(null);
   
-  // Real-world: Cancellation needs a ref to track the controller across renders
   const abortControllerRef = useRef<AbortController | null>(null);
   const { toast } = useToast();
 
-  // Keyboard Shortcuts (Ctrl+Enter to process, Esc to cancel)
+  // Load state from localStorage on mount (Simulated Persistence)
+  useEffect(() => {
+    const saved = localStorage.getItem('pixelopt_last_batch');
+    if (saved) {
+      const { results: savedResults, options: savedOptions } = JSON.parse(saved);
+      // We don't restore blobs (too big for localStorage), but we restore the metadata
+      setResults(savedResults.map((r: any) => ({ ...r, blob: new Blob() })));
+      setOptions(savedOptions);
+    }
+  }, []);
+
+  // Keyboard Shortcuts: Pragmatic engineer workflow
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         if (!isProcessing && files.length > 0) handleProcess();
       }
-      if (e.key === 'Escape' && isProcessing) {
-        handleCancel();
-      }
+      if (e.key === 'Escape' && isProcessing) handleCancel();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isProcessing, files.length, options]);
 
   const handleFilesAdded = useCallback((newFiles: File[]) => {
-    // Basic deduplication by name/size to prevent accidental double-uploads
     setFiles(prev => {
       const existing = new Set(prev.map(f => `${f.name}-${f.size}`));
       const unique = newFiles.filter(f => !existing.has(`${f.name}-${f.size}`));
@@ -60,16 +71,14 @@ export default function MainApp() {
     setResults([]);
     setProgress(0);
     setEstimatedTime(null);
+    localStorage.removeItem('pixelopt_last_batch');
   };
 
   const handleCancel = () => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       setIsProcessing(false);
-      toast({
-        title: "Process Cancelled",
-        description: "Stopped batch operation.",
-      });
+      toast({ title: "Process Aborted", description: "Batch operation stopped by user." });
     }
   };
 
@@ -77,14 +86,11 @@ export default function MainApp() {
     if (files.length === 0) return;
     setIsProcessing(true);
     try {
-      // Analyze a representative image (the first one)
       const dataUri = await fileToDataUri(files[0]);
       const recommendation = await recommendCompressionSettings({ imageDataUri: dataUri });
       
       const formatMap: Record<string, CompressionOptions['format']> = {
-        'jpeg': 'image/jpeg',
-        'png': 'image/png',
-        'webp': 'image/webp'
+        'jpeg': 'image/jpeg', 'png': 'image/png', 'webp': 'image/webp'
       };
 
       setOptions(prev => ({
@@ -95,16 +101,9 @@ export default function MainApp() {
         maxHeight: recommendation.recommendedMaxHeight
       }));
 
-      toast({
-        title: "AI Analysis Applied",
-        description: recommendation.reasoning,
-      });
+      toast({ title: "AI Tuning Applied", description: recommendation.reasoning });
     } catch (error) {
-      toast({
-        variant: "destructive",
-        title: "AI Analysis Failed",
-        description: "Could not reach the AI service. Using manual settings.",
-      });
+      toast({ variant: "destructive", title: "AI Analysis Offline", description: "Falling back to manual settings." });
     } finally {
       setIsProcessing(false);
     }
@@ -116,19 +115,21 @@ export default function MainApp() {
     setIsProcessing(true);
     setProgress(0);
     setResults([]);
+    setAvgTimePerFile(null);
     
     abortControllerRef.current = new AbortController();
-    const startTime = Date.now();
-    const newResults: ProcessedImage[] = [];
+    const batchStartTime = Date.now();
+    const currentResults: ProcessedImage[] = [];
     
     for (let i = 0; i < files.length; i++) {
       if (abortControllerRef.current.signal.aborted) break;
 
+      const fileStartTime = Date.now();
       try {
         const file = files[i];
         const res = await compressImage(file, options, abortControllerRef.current.signal);
         
-        newResults.push({
+        const resultItem: ProcessedImage = {
           name: file.name,
           originalSize: res.metrics.originalSize,
           compressedSize: res.metrics.compressedSize,
@@ -139,71 +140,68 @@ export default function MainApp() {
           blob: res.blob,
           status: res.metrics.status,
           errorMessage: res.metrics.errorMessage
-        });
+        };
+        currentResults.push(resultItem);
 
-        // Update progress and estimation
+        // Update progress & smart ETA
         const currentProgress = Math.round(((i + 1) / files.length) * 100);
         setProgress(currentProgress);
 
-        // Simple time estimation based on elapsed time
-        const elapsed = Date.now() - startTime;
-        const avgTimePerFile = elapsed / (i + 1);
-        const remainingFiles = files.length - (i + 1);
-        const remainingMs = avgTimePerFile * remainingFiles;
-        
-        if (remainingMs > 1000) {
-          setEstimatedTime(`${Math.ceil(remainingMs / 1000)}s remaining`);
-        } else {
-          setEstimatedTime(null);
-        }
+        const duration = Date.now() - fileStartTime;
+        setAvgTimePerFile(prev => {
+          const nextAvg = prev === null ? duration : (EMA_ALPHA * duration + (1 - EMA_ALPHA) * prev);
+          const remaining = (files.length - (i + 1)) * nextAvg;
+          if (remaining > 1000) setEstimatedTime(`~${Math.ceil(remaining / 1000)}s remaining`);
+          else setEstimatedTime(null);
+          return nextAvg;
+        });
 
       } catch (err: any) {
         if (err.name === 'AbortError') break;
-        console.error(`Failed to process ${files[i].name}`, err);
-        newResults.push({
+        currentResults.push({
           name: files[i].name,
           originalSize: files[i].size,
           compressedSize: 0,
-          psnr: 0,
-          ssim: 0,
-          ratio: 0,
-          dataUrl: '',
-          blob: new Blob(),
+          psnr: 0, ssim: 0, ratio: 0, dataUrl: '', blob: new Blob(),
           status: 'error',
-          errorMessage: err.message || 'Unknown processing error'
+          errorMessage: err.message || 'Processing engine failure.'
         });
       }
     }
 
-    setResults(newResults);
+    setResults([...currentResults]);
     setIsProcessing(false);
     setEstimatedTime(null);
     
     if (!abortControllerRef.current.signal.aborted) {
-      toast({
-        title: "Batch Complete",
-        description: `Processed ${newResults.length} images.`,
-      });
+      // Save state metadata for recovery (excluding binary blobs)
+      const metadataOnly = currentResults.map(({ blob, dataUrl, ...rest }) => rest);
+      localStorage.setItem('pixelopt_last_batch', JSON.stringify({ results: metadataOnly, options }));
+      
+      toast({ title: "Batch Finalized", description: `Successfully processed ${currentResults.length} items.` });
     }
   };
 
   const handleBulkDownload = async () => {
     if (results.length === 0) return;
     const zip = new JSZip();
-    // Only add successful results to the zip
-    const successful = results.filter(r => r.status !== 'error');
+    const successful = results.filter(r => r.status !== 'error' && r.blob.size > 0);
     
+    if (successful.length === 0) {
+      toast({ variant: "destructive", title: "No Data to Export", description: "No valid compressed files were generated." });
+      return;
+    }
+
     successful.forEach(res => {
-      // Real-world: Check if filename exists, or add prefix to avoid overwriting originals
-      const prefix = options.format.split('/')[1];
-      zip.file(`${prefix}_${res.name}`, res.blob);
+      const ext = options.format.split('/')[1];
+      zip.file(`${res.name.split('.')[0]}_opt.${ext}`, res.blob);
     });
 
     const content = await zip.generateAsync({ type: "blob" });
     const url = URL.createObjectURL(content);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `pixelopt_batch_${Date.now()}.zip`;
+    a.download = `pixelopt_export_${Date.now()}.zip`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -215,34 +213,33 @@ export default function MainApp() {
           <div className="flex justify-between items-center">
             <h2 className="text-xl font-headline font-semibold flex items-center gap-2">
               <RotateCcw className="w-5 h-5 text-accent" />
-              1. Upload Images
+              1. Staging Area
             </h2>
             {files.length > 0 && (
               <Button variant="ghost" size="sm" onClick={handleReset} className="text-destructive hover:text-destructive">
-                Clear All
+                Reset Queue
               </Button>
             )}
           </div>
-          <Dropzone 
-            onFilesAdded={handleFilesAdded} 
-            files={files} 
-            onRemoveFile={handleRemoveFile} 
-          />
+          <Dropzone onFilesAdded={handleFilesAdded} files={files} onRemoveFile={handleRemoveFile} />
         </section>
 
         {isProcessing && (
-          <section className="space-y-4 animate-in fade-in slide-in-from-top-4 bg-muted/30 p-4 rounded-xl border">
+          <section className="space-y-4 animate-in fade-in slide-in-from-top-4 bg-muted/30 p-4 rounded-xl border border-primary/20">
             <div className="flex justify-between items-end">
               <div className="space-y-1">
-                <h3 className="text-sm font-semibold">Processing Batch...</h3>
-                <p className="text-xs text-muted-foreground">{estimatedTime || 'Calculating remaining time...'}</p>
+                <h3 className="text-sm font-bold flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-primary" />
+                  Processing...
+                </h3>
+                <p className="text-[10px] text-muted-foreground uppercase tracking-widest font-black">{estimatedTime || 'Calibrating...'}</p>
               </div>
-              <span className="text-sm font-mono font-bold text-primary">{progress}%</span>
+              <span className="text-lg font-mono font-black text-primary">{progress}%</span>
             </div>
             <Progress value={progress} className="h-3" />
-            <Button variant="outline" size="sm" onClick={handleCancel} className="w-full text-destructive">
+            <Button variant="outline" size="sm" onClick={handleCancel} className="w-full text-destructive border-destructive/20 hover:bg-destructive/10">
               <XCircle className="w-4 h-4 mr-2" />
-              Cancel Batch
+              Abort Operation
             </Button>
           </section>
         )}
@@ -252,11 +249,11 @@ export default function MainApp() {
             <div className="flex justify-between items-center">
               <h2 className="text-xl font-headline font-semibold flex items-center gap-2">
                 <CheckCircle2 className="w-5 h-5 text-emerald-500" />
-                3. Quality Reports
+                3. Quality Audit
               </h2>
-              <Button onClick={handleBulkDownload} variant="outline" size="sm" className="gap-2 border-primary/50 text-primary hover:bg-primary/5">
+              <Button onClick={handleBulkDownload} variant="default" size="sm" className="gap-2 shadow-lg shadow-primary/10">
                 <Download className="w-4 h-4" />
-                Download Optimized (ZIP)
+                Download Optimized Archive
               </Button>
             </div>
             <ResultsTable results={results} />
@@ -268,7 +265,7 @@ export default function MainApp() {
         <div className="space-y-6">
           <h2 className="text-xl font-headline font-semibold flex items-center gap-2">
             <Wand2 className="w-5 h-5 text-primary" />
-            2. Configure & Run
+            2. Engine Rules
           </h2>
           <SettingsPanel 
             options={options} 
@@ -279,7 +276,7 @@ export default function MainApp() {
           />
           <div className="space-y-2">
             <Button 
-              className="w-full h-14 text-lg font-bold shadow-lg shadow-primary/20 transition-all hover:scale-[1.02] active:scale-95" 
+              className="w-full h-14 text-lg font-black shadow-xl shadow-primary/20 transition-all hover:translate-y-[-2px] active:translate-y-[1px]" 
               size="lg"
               onClick={handleProcess}
               disabled={files.length === 0 || isProcessing}
@@ -287,7 +284,7 @@ export default function MainApp() {
               {isProcessing ? (
                 <>
                   <Loader2 className="mr-2 h-6 w-6 animate-spin" />
-                  Optimizing...
+                  Crunching Pixels...
                 </>
               ) : (
                 <>
@@ -296,9 +293,10 @@ export default function MainApp() {
                 </>
               )}
             </Button>
-            <p className="text-[10px] text-center text-muted-foreground uppercase tracking-wider font-semibold">
-              Tip: Press <kbd className="bg-muted px-1 rounded">Ctrl</kbd>+<kbd className="bg-muted px-1 rounded">Enter</kbd> to start
-            </p>
+            <div className="flex justify-center gap-4 text-[9px] uppercase tracking-widest font-black text-muted-foreground">
+              <span>CTRL + ENTER to run</span>
+              <span>ESC to cancel</span>
+            </div>
           </div>
         </div>
       </div>

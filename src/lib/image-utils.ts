@@ -15,6 +15,7 @@ export type CompressionMetrics = {
   savedBytes: number;
   status: 'success' | 'warning' | 'error';
   errorMessage?: string;
+  imageType?: 'photo' | 'graphic' | 'screenshot'; // Added for pragmatic reporting
 };
 
 export type CompressionOptions = {
@@ -22,12 +23,12 @@ export type CompressionOptions = {
   format: 'image/jpeg' | 'image/png' | 'image/webp';
   maxWidth?: number;
   maxHeight?: number;
-  skipIfLarger?: boolean; // Real-world: sometimes compression actually increases size
+  skipIfLarger?: boolean;
+  preserveMetadata?: boolean; // Note: Canvas API usually strips EXIF, which is often a "feature" for web
 };
 
 /**
  * Standard byte formatter. 
- * Decimals=2 is usually overkill for KB, but helpful for MB.
  */
 export function formatBytes(bytes: number, decimals = 2) {
   if (bytes === 0) return '0 Bytes';
@@ -42,20 +43,20 @@ export async function fileToDataUri(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result as string);
-    reader.onerror = () => reject(new Error(`Failed to read file: ${file.name}`));
+    reader.onerror = () => reject(new Error(`IO Error: Could not read ${file.name}. Possibly a permission issue or corrupted sector.`));
     reader.readAsDataURL(file);
   });
 }
 
 /**
  * Loads an image with a safety timeout. 
- * Some browsers hang on huge or partially corrupted images.
+ * Real-world: Some browsers hang on huge or partially corrupted images.
  */
-export async function loadImage(src: string, timeoutMs = 10000): Promise<HTMLImageElement> {
+export async function loadImage(src: string, timeoutMs = 15000): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      img.src = ''; // Cancel loading
-      reject(new Error('Image load timeout - file might be too large or corrupted'));
+      img.src = ''; 
+      reject(new Error('Image decode timeout. The file might be too large for the browser to buffer safely.'));
     }, timeoutMs);
 
     const img = new Image();
@@ -65,29 +66,33 @@ export async function loadImage(src: string, timeoutMs = 10000): Promise<HTMLIma
     };
     img.onerror = () => {
       clearTimeout(timer);
-      reject(new Error('Browser failed to decode image. Check file integrity.'));
+      reject(new Error('Browser decode failed. Likely a corrupted header or unsupported color profile (e.g. some CMYK JPEGs).'));
     };
     img.src = src;
   });
 }
 
 /**
- * Extracts raw pixel data for metric calculations.
- * Use 'willReadFrequently' for better performance on repeated calls.
+ * Rudimentary content detection.
+ * Logic: If it's a PNG and has few colors, it's likely a graphic/screenshot.
  */
-function getPixelData(img: HTMLImageElement | HTMLCanvasElement, width: number, height: number): Uint8ClampedArray {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) throw new Error('Could not get 2D context - check hardware acceleration');
-  
-  ctx.drawImage(img, 0, 0, width, height);
-  return ctx.getImageData(0, 0, width, height).data;
+function detectContent(img: HTMLImageElement, ctx: CanvasRenderingContext2D): 'photo' | 'graphic' | 'screenshot' {
+  // We sample a small area to keep performance snappy
+  try {
+    const sample = ctx.getImageData(0, 0, Math.min(img.width, 100), Math.min(img.height, 100)).data;
+    const uniqueColors = new Set();
+    for (let i = 0; i < sample.length; i += 4) {
+      uniqueColors.add(`${sample[i]},${sample[i+1]},${sample[i+2]}`);
+      if (uniqueColors.size > 256) return 'photo';
+    }
+    return uniqueColors.size < 64 ? 'graphic' : 'screenshot';
+  } catch (e) {
+    return 'photo'; // Fallback to safe default
+  }
 }
 
 /**
- * PSNR: Lower is worse. >40dB is typically "indistinguishable".
+ * PSNR Calculation.
  */
 export function calculatePSNR(original: Uint8ClampedArray, compressed: Uint8ClampedArray): number {
   let mse = 0;
@@ -97,14 +102,11 @@ export function calculatePSNR(original: Uint8ClampedArray, compressed: Uint8Clam
   }
   mse /= original.length;
   if (mse === 0) return 100;
-  // Standard PSNR formula
   return 10 * Math.log10((255 * 255) / mse);
 }
 
 /**
- * Simplified SSIM.
- * Real SSIM is compute-intensive. This is a "good enough" approximation 
- * for a web worker/main thread to not freeze the UI for 5 seconds.
+ * Simplified SSIM for web performance.
  */
 export function calculateSSIM(original: Uint8ClampedArray, compressed: Uint8ClampedArray): number {
   const K1 = 0.01;
@@ -119,7 +121,7 @@ export function calculateSSIM(original: Uint8ClampedArray, compressed: Uint8Clam
     muY += compressed[i];
   }
   muX /= original.length;
-  muY /= compressed.length;
+  muY /= original.length;
 
   let sigmaX2 = 0, sigmaY2 = 0, sigmaXY = 0;
   for (let i = 0; i < original.length; i++) {
@@ -139,25 +141,20 @@ export function calculateSSIM(original: Uint8ClampedArray, compressed: Uint8Clam
   return Math.min(1, Math.max(0, ssim));
 }
 
-/**
- * The workhorse function. 
- * Handles resizing, format conversion, and metrics.
- */
 export async function compressImage(
   file: File,
   options: CompressionOptions,
   signal?: AbortSignal
 ): Promise<{ blob: Blob; metrics: CompressionMetrics; dataUrl: string }> {
-  // Check for early cancellation
-  if (signal?.aborted) throw new Error('Operation cancelled');
+  if (signal?.aborted) throw new Error('Abort: User cancelled process.');
 
   const originalDataUri = await fileToDataUri(file);
   const img = await loadImage(originalDataUri);
 
-  // Determine scale while maintaining aspect ratio
   let targetWidth = img.width;
   let targetHeight = img.height;
 
+  // Aspect ratio scaling
   if (options.maxWidth && targetWidth > options.maxWidth) {
     targetHeight = Math.round((options.maxWidth / targetWidth) * targetHeight);
     targetWidth = options.maxWidth;
@@ -167,49 +164,55 @@ export async function compressImage(
     targetHeight = options.maxHeight;
   }
 
-  // NOTE: If we're resizing, we always proceed. 
-  // If we're not resizing, we might want to skip if the source is already small.
+  // Check for massive images that might crash the browser canvas (safari limit is ~16k)
+  if (targetWidth > 16384 || targetHeight > 16384) {
+    throw new Error('Image dimensions exceed browser hardware limits. Please downscale first.');
+  }
 
   const canvas = document.createElement('canvas');
   canvas.width = targetWidth;
   canvas.height = targetHeight;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas context failed');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('Canvas allocation failed. Memory might be low.');
 
-  // Handle color profiles: Browsers usually handle ICC profiles automatically 
-  // when drawing to canvas, but results can vary between Chrome/Safari.
   ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+  const imageType = detectContent(img, ctx);
 
   return new Promise((resolve, reject) => {
-    // Listen for cancellation during the async toBlob operation
-    const abortHandler = () => {
-      reject(new Error('Operation cancelled'));
-    };
+    const abortHandler = () => reject(new Error('Abort: Batch cancelled.'));
     signal?.addEventListener('abort', abortHandler);
 
     canvas.toBlob(
       async (blob) => {
         signal?.removeEventListener('abort', abortHandler);
-        if (!blob) return reject(new Error('Browser failed to encode image blob.'));
+        if (!blob) return reject(new Error('Encoder failure: Browser could not generate blob.'));
         
-        // Final sanity check: if the "compressed" version is larger, 
-        // we might just want the original (unless the user changed the format).
         const isLarger = blob.size > file.size;
-        
         const compressedDataUrl = URL.createObjectURL(blob);
+        
         let psnr = 0;
         let ssim = 0;
 
         try {
-          // Metrics are expensive for large images. 
-          // We limit the pixel analysis area if it's too big to avoid memory spikes.
-          const compressedImg = await loadImage(compressedDataUrl);
-          const originalPixels = getPixelData(img, targetWidth, targetHeight);
-          const compressedPixels = getPixelData(compressedImg, targetWidth, targetHeight);
-          psnr = calculatePSNR(originalPixels, compressedPixels);
-          ssim = calculateSSIM(originalPixels, compressedPixels);
+          // We only do deep analysis for images under 4k to keep the UI thread from locking up
+          if (targetWidth * targetHeight < 4096 * 4096) {
+            const compressedImg = await loadImage(compressedDataUrl);
+            const originalPixels = ctx.getImageData(0, 0, targetWidth, targetHeight).data;
+            
+            const analysisCanvas = document.createElement('canvas');
+            analysisCanvas.width = targetWidth;
+            analysisCanvas.height = targetHeight;
+            const aCtx = analysisCanvas.getContext('2d');
+            aCtx?.drawImage(compressedImg, 0, 0);
+            const compressedPixels = aCtx?.getImageData(0, 0, targetWidth, targetHeight).data;
+
+            if (compressedPixels) {
+              psnr = calculatePSNR(originalPixels, compressedPixels);
+              ssim = calculateSSIM(originalPixels, compressedPixels);
+            }
+          }
         } catch (e) {
-          console.warn('Metric calculation failed - image might be too large for dual-buffer analysis', e);
+          console.warn('Fidelity analysis skipped for this frame (likely memory constraints).');
         }
         
         const metrics: CompressionMetrics = {
@@ -220,7 +223,8 @@ export async function compressImage(
           ratio: file.size / blob.size,
           savedBytes: Math.max(0, file.size - blob.size),
           status: isLarger ? 'warning' : 'success',
-          errorMessage: isLarger ? 'File size increased. Original might be highly optimized already.' : undefined
+          errorMessage: isLarger ? 'Growth detected: Compressed version is larger than source.' : undefined,
+          imageType
         };
 
         resolve({ blob, metrics, dataUrl: compressedDataUrl });
