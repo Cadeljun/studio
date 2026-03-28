@@ -11,7 +11,7 @@ export default function Home() {
       <header className="bg-white border-b border-border py-4 mb-8 shadow-sm sticky top-0 z-50">
         <div className="container mx-auto px-4 flex justify-between items-center">
           <div className="flex flex-col gap-1">
-            <div className="relative w-40 h-10 md:w-48 md:h-12 lg:w-56 lg:h-14 transition-all">
+            <div className="relative w-48 h-12 md:w-60 md:h-16 lg:w-72 lg:h-20 transition-all">
               <Image 
                 src="https://i.imgur.com/JYDioVL.png" 
                 alt="PixelOpt Logo" 
