@@ -2,6 +2,7 @@ import MainApp from '@/components/PixelOpt/MainApp';
 import { Zap, BarChart3, ShieldCheck, Terminal, HelpCircle } from 'lucide-react';
 import { Toaster } from '@/components/ui/toaster';
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/components/ui/accordion';
+import Image from 'next/image';
 
 export default function Home() {
   return (
@@ -10,8 +11,14 @@ export default function Home() {
       <header className="bg-white border-b border-border py-4 mb-8 shadow-sm sticky top-0 z-50">
         <div className="container mx-auto px-4 flex justify-between items-center">
           <div className="flex items-center gap-3">
-            <div className="bg-primary p-2 rounded-xl shadow-lg rotate-3">
-              <Zap className="w-6 h-6 text-white" />
+            <div className="relative w-10 h-10 overflow-hidden rounded-xl shadow-lg rotate-3 border bg-white">
+              <Image 
+                src="https://i.imgur.com/JYDioVL.png" 
+                alt="PixelOpt Logo" 
+                fill 
+                className="object-contain p-1"
+                priority
+              />
             </div>
             <div>
               <h1 className="text-2xl font-headline font-black tracking-tighter text-slate-900">PixelOpt <span className="text-primary">v2.1</span></h1>
