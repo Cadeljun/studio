@@ -10,20 +10,21 @@ export default function Home() {
       {/* Header */}
       <header className="bg-white border-b border-border py-4 mb-8 shadow-sm sticky top-0 z-50">
         <div className="container mx-auto px-4 flex justify-between items-center">
-          <div className="flex items-center gap-3">
-            <div className="relative w-10 h-10 overflow-hidden rounded-xl shadow-lg rotate-3 border bg-white">
+          <div className="flex flex-col gap-1">
+            <div className="relative w-40 h-10 md:w-48 md:h-12 lg:w-56 lg:h-14 transition-all">
               <Image 
                 src="https://i.imgur.com/JYDioVL.png" 
                 alt="PixelOpt Logo" 
                 fill 
-                className="object-contain p-1"
+                className="object-contain object-left"
                 priority
               />
+              {/* Semantic H1 for SEO and Accessibility */}
+              <h1 className="sr-only">PixelOpt v2.1</h1>
             </div>
-            <div>
-              <h1 className="text-2xl font-headline font-black tracking-tighter text-slate-900">PixelOpt <span className="text-primary">v2.1</span></h1>
-              <p className="text-[10px] uppercase tracking-widest text-muted-foreground font-bold leading-none">High-Throughput Compression</p>
-            </div>
+            <p className="text-[9px] md:text-[10px] uppercase tracking-[0.2em] text-muted-foreground font-black leading-none pl-1">
+              High-Throughput Compression
+            </p>
           </div>
           <nav className="hidden md:flex items-center gap-8">
             <div className="flex items-center gap-1.5 text-xs font-bold text-slate-600">
